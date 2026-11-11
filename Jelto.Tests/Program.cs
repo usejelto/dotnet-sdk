@@ -605,59 +605,66 @@ var tests = new (string Name, Action Run)[] {
         Check(times[9899]<=1000,"track p99 >1ms");Check(peak<=2097152,"SDK memory >2MiB");
     })
 };
-foreach(var test in tests) {
-    try { test.Run(); Console.WriteLine("PASS "+test.Name); }
-    catch(Exception error) { failures++; Console.Error.WriteLine("FAIL "+test.Name+": "+error); }
+foreach (var test in tests)
+{
+    try { test.Run(); Console.WriteLine("PASS " + test.Name); }
+    catch (Exception error) { failures++; Console.Error.WriteLine("FAIL " + test.Name + ": " + error); }
 }
-Console.WriteLine($"{tests.Length-failures} passed, {failures} failed; {System.Runtime.InteropServices.RuntimeInformation.OSDescription}; {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}; .NET {Environment.Version}");
-return failures==0?0:1;
+Console.WriteLine($"{tests.Length - failures} passed, {failures} failed; {System.Runtime.InteropServices.RuntimeInformation.OSDescription}; {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}; .NET {Environment.Version}");
+return failures == 0 ? 0 : 1;
 
-static void Check(bool condition,string message) { if(!condition)throw new InvalidOperationException(message); }
+static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
 static object AdmissionGate(Engine sdk) => typeof(Engine).GetField("gate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(sdk)!;
-static JsonElement State(Engine sdk) { using var doc=JsonDocument.Parse(sdk.Export());return doc.RootElement.Clone(); }
-static JsonElement[] Events(Engine sdk)=>State(sdk).GetProperty("queue").GetProperty("events").EnumerateArray().ToArray();
-static void Wait(Func<bool> predicate,int millis) { var until=Environment.TickCount64+millis;while(!predicate()){if(Environment.TickCount64>=until)throw new TimeoutException();Thread.Sleep(10);} }
+static JsonElement State(Engine sdk) { using var doc = JsonDocument.Parse(sdk.Export()); return doc.RootElement.Clone(); }
+static JsonElement[] Events(Engine sdk) => State(sdk).GetProperty("queue").GetProperty("events").EnumerateArray().ToArray();
+static void Wait(Func<bool> predicate, int millis) { var until = Environment.TickCount64 + millis; while (!predicate()) { if (Environment.TickCount64 >= until) throw new TimeoutException(); Thread.Sleep(10); } }
 
-internal static class Uuid { internal static int Version(this Guid id)=>Convert.ToInt32(id.ToString("D")[14].ToString(),16); }
+internal static class Uuid { internal static int Version(this Guid id) => Convert.ToInt32(id.ToString("D")[14].ToString(), 16); }
 internal sealed class Box : IDisposable
 {
-    internal string Path {get;}=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"jelto-dotnet-test-"+Guid.NewGuid());
-    internal Engine Sdk {get;}
-    internal Box(string? endpoint=null,string? pin=null,string? platform=null,string? appVersion=null,Action<string>? beforeStorageReplace=null)=>Sdk=new(Path,endpoint??"http://127.0.0.1:1/v1/e",pin,platform,appVersion,beforeStorageReplace);
-    public void Dispose(){Sdk.Dispose();try{Directory.Delete(Path,true);}catch{}}
+    internal string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jelto-dotnet-test-" + Guid.NewGuid());
+    internal Engine Sdk { get; }
+    internal Box(string? endpoint = null, string? pin = null, string? platform = null, string? appVersion = null, Action<string>? beforeStorageReplace = null) => Sdk = new(Path, endpoint ?? "http://127.0.0.1:1/v1/e", pin, platform, appVersion, beforeStorageReplace);
+    public void Dispose() { Sdk.Dispose(); try { Directory.Delete(Path, true); } catch { } }
 }
 internal sealed class Server : IDisposable
 {
-    private readonly HttpListener listener=new();
-    private readonly CancellationTokenSource cancelled=new();
-    internal string Url {get;}
-    internal ConcurrentQueue<string> Bodies {get;}=new();
-    internal IEnumerable<JsonElement> Requests=>Bodies.Select(b=>{using var doc=JsonDocument.Parse(b);return doc.RootElement.Clone();});
-    internal ConcurrentQueue<string?> Cookies {get;}=new();
-    internal int Status=202,DelayMs;
-    internal string Body="{}";
-    internal string? RetryAfter,Redirect;
-    internal Server(){
-        var probe=new TcpListener(IPAddress.Loopback,0);probe.Start();var port=((IPEndPoint)probe.LocalEndpoint).Port;probe.Stop();
-        var prefix=$"http://127.0.0.1:{port}/";Url=prefix+"v1/e";listener.Prefixes.Add(prefix);listener.Start();_=Serve();
+    private readonly HttpListener listener = new();
+    private readonly CancellationTokenSource cancelled = new();
+    internal string Url { get; }
+    internal ConcurrentQueue<string> Bodies { get; } = new();
+    internal IEnumerable<JsonElement> Requests => Bodies.Select(b => { using var doc = JsonDocument.Parse(b); return doc.RootElement.Clone(); });
+    internal ConcurrentQueue<string?> Cookies { get; } = new();
+    internal int Status = 202, DelayMs;
+    internal string Body = "{}";
+    internal string? RetryAfter, Redirect;
+    internal Server()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); var port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
+        var prefix = $"http://127.0.0.1:{port}/"; Url = prefix + "v1/e"; listener.Prefixes.Add(prefix); listener.Start(); _ = Serve();
     }
-    private async Task Serve(){
-        while(!cancelled.IsCancellationRequested){
-            HttpListenerContext ctx;try{ctx=await listener.GetContextAsync();}catch{return;}
-            _=Reply(ctx);
+    private async Task Serve()
+    {
+        while (!cancelled.IsCancellationRequested)
+        {
+            HttpListenerContext ctx; try { ctx = await listener.GetContextAsync(); } catch { return; }
+            _ = Reply(ctx);
         }
     }
-    private async Task Reply(HttpListenerContext ctx){
-        try{
-            using var input=new StreamReader(ctx.Request.InputStream);Bodies.Enqueue(await input.ReadToEndAsync());Cookies.Enqueue(ctx.Request.Headers["Cookie"]);
-            var status=Status;var body=Body;var delay=DelayMs;
-            if(delay>0)await Task.Delay(delay,cancelled.Token);
-            ctx.Response.StatusCode=status;ctx.Response.Headers["Set-Cookie"]="tracking=no; Path=/";
-            if(RetryAfter is not null)ctx.Response.Headers["Retry-After"]=RetryAfter;
-            if(Redirect is not null)ctx.Response.Headers["Location"]=Redirect;
-            var bytes=Encoding.UTF8.GetBytes(body);ctx.Response.ContentLength64=bytes.Length;
-            await ctx.Response.OutputStream.WriteAsync(bytes);ctx.Response.Close();
-        }catch{}
+    private async Task Reply(HttpListenerContext ctx)
+    {
+        try
+        {
+            using var input = new StreamReader(ctx.Request.InputStream); Bodies.Enqueue(await input.ReadToEndAsync()); Cookies.Enqueue(ctx.Request.Headers["Cookie"]);
+            var status = Status; var body = Body; var delay = DelayMs;
+            if (delay > 0) await Task.Delay(delay, cancelled.Token);
+            ctx.Response.StatusCode = status; ctx.Response.Headers["Set-Cookie"] = "tracking=no; Path=/";
+            if (RetryAfter is not null) ctx.Response.Headers["Retry-After"] = RetryAfter;
+            if (Redirect is not null) ctx.Response.Headers["Location"] = Redirect;
+            var bytes = Encoding.UTF8.GetBytes(body); ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes); ctx.Response.Close();
+        }
+        catch { }
     }
-    public void Dispose(){cancelled.Cancel();listener.Close();cancelled.Dispose();}
+    public void Dispose() { cancelled.Cancel(); listener.Close(); cancelled.Dispose(); }
 }
