@@ -13,8 +13,11 @@ CONFORMANCE_HOST = $(if $(filter Windows_NT,$(OS)),$(CURDIR)/ConformanceHost/bin
 build:
 	DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) build ConformanceHost -c Release -p:UseSharedCompilation=false
 
+# The package targets net8.0, so the tests run on that runtime as well as on
+# the .NET 10 runtime the build uses.
 test:
-	DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) run --project Jelto.Tests -c Release -p:UseSharedCompilation=false
+	DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) run --project Jelto.Tests -c Release --framework net8.0 -p:UseSharedCompilation=false
+	DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) run --project Jelto.Tests -c Release --framework net10.0 -p:UseSharedCompilation=false
 
 conformance: build
 	$(MAKE) conformance-run

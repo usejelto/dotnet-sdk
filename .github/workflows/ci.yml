@@ -58,7 +58,11 @@ jobs:
           cache: false
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          # The .NET 10 SDK builds everything; the .NET 8 SDK brings the runtime
+          # the net8.0 test run needs, the oldest one the package supports.
+          dotnet-version: |
+            8.0.x
+            10.0.x
       # The same command a contributor runs: tests, the package, the examples
       # and the security scans. The scanners do not depend on the platform, so
       # the Windows row repeats the rest.
