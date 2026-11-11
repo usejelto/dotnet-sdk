@@ -52,4 +52,4 @@ verify-examples: package
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net8.0
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net10.0
 
-security: secrets
+security: secrets workflow-audit
