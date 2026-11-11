@@ -5,6 +5,10 @@
 # arrive from the contracts repository as a checksummed snapshot; `make inputs`
 # in the backend refreshes it, and nothing edits it here.
 include vendor/quality/quality.mk
+# opengrep community rules for C# (language security and correctness, and the
+# .NET cryptography and configuration rules), and the Unicode rule for
+# bidirectional control characters, which covers C#, Python, JSON and YAML.
+QUALITY_COMMUNITY_RULES = csharp/lang/security csharp/lang/correctness csharp/dotnet/security generic/unicode/security
 DOTNET ?= dotnet
 JELTO_CONTRACTS_DIR ?=
 JELTO_CONTRACTS_VERSION = $(shell python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$(JELTO_CONTRACTS_DIR)/spec/contracts/manifest.json")
@@ -71,4 +75,4 @@ format-check:
 		DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) format --verify-no-changes "$$project" || status=1; \
 	done; exit $$status
 
-security: secrets workflow-audit
+security: secrets workflow-audit sast
