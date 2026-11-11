@@ -13,6 +13,9 @@
          finding fails the build. A deliberate exception is marked at its line
          with #pragma warning disable or [SuppressMessage], with the reason. -->
     <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <!-- The code-style rules .editorconfig raises to warning or error (unused
+         private members) run in every build, not only in the editor. -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <DebugType>embedded</DebugType>

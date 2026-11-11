@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := test
-.PHONY: build test conformance conformance-run conformance-twice package verify-examples security check
+.PHONY: build test conformance conformance-run conformance-twice package verify-examples security check format-check
 
 # The shared quality targets (hooks, tools, secrets, osv, workflow-audit, sast)
 # arrive from the contracts repository as a checksummed snapshot; `make inputs`
@@ -59,6 +59,16 @@ verify-examples: package
 # CI runs; the Windows row repeats the platform-sensitive part. Conformance
 # twice runs beside it in CI on release or on request. The package has no
 # PackageReference and so no lockfile, which leaves OSV-Scanner nothing to read.
-check: test build verify-examples security
+check: format-check test build verify-examples security
+
+# dotnet format verifies whitespace and code style against .editorconfig (and
+# repeats the analyzers the build runs). It skips referenced projects, so each
+# project is checked on its own; `dotnet format <project>` applies the fixes.
+FORMAT_PROJECTS = Jelto Jelto.Tests ConformanceHost
+format-check:
+	@status=0; for project in $(FORMAT_PROJECTS); do \
+		echo "dotnet format --verify-no-changes $$project"; \
+		DOTNET_CLI_TELEMETRY_OPTOUT=1 $(DOTNET) format --verify-no-changes "$$project" || status=1; \
+	done; exit $$status
 
 security: secrets workflow-audit

@@ -1,0 +1,28 @@
+# Formatting and code style for the C# sources. `make format-check` verifies
+# both with `dotnet format`; the build enforces the code-style severities below
+# (EnforceCodeStyleInBuild in Directory.Build.props). The settings match the
+# code as it is written.
+root = true
+
+[*.cs]
+# UTF-8 without a byte-order mark, LF line endings, four-space indentation, a
+# final newline and no trailing whitespace.
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# Braces open on their own line for types, members, accessors and control
+# blocks. A lambda, an anonymous method, an object or collection initializer
+# and an anonymous type open theirs at the end of the line.
+csharp_new_line_before_open_brace = types, methods, properties, accessors, control_blocks
+# Several members of an object initializer or an anonymous type may share a line.
+csharp_new_line_before_members_in_object_initializers = false
+csharp_new_line_before_members_in_anonymous_types = false
+
+# Dead code: a private member that nothing uses (IDE0051) or nothing reads
+# (IDE0052) fails the build.
+dotnet_diagnostic.IDE0051.severity = error
+dotnet_diagnostic.IDE0052.severity = error

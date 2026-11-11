@@ -59,7 +59,7 @@ contracts wire and conformance specifications for expected behavior.
 
 ## Checks and exceptions
 
-`make check` is the whole gate, and the command CI runs on Linux. It runs `test`, `build`, `verify-examples` and `security`. `make hooks`
+`make check` is the whole gate, and the command CI runs on Linux. It runs `format-check`, `test`, `build`, `verify-examples` and `security`. `make hooks`
 enables two Git hooks once per clone: `commit-msg` rejects a subject that is
 not a Conventional Commit, and `pre-commit` runs gitleaks over the staged
 changes. Do not bypass them with `--no-verify`.
@@ -73,7 +73,8 @@ overrides the location), and `make tools` installs them all ahead of time.
 
 | Target | Tool | What it checks |
 |---|---|---|
-| `make build`, `make test` | .NET analyzers | the recommended code-quality rules (`AnalysisLevel` `latest-recommended` in `Directory.Build.props`), every finding an error |
+| `make build`, `make test` | .NET analyzers | the recommended code-quality rules (`AnalysisLevel` `latest-recommended` in `Directory.Build.props`), and private members nothing uses or reads (IDE0051, IDE0052 in `.editorconfig`), every finding an error |
+| `make format-check` | dotnet format | whitespace and code style of each project against `.editorconfig` (`dotnet format <project>` applies them) |
 | `make secrets` | gitleaks | the whole Git history for credentials |
 | `make workflow-audit` | actionlint, zizmor | workflow syntax, script injection, permissions and pinning |
 
@@ -84,7 +85,9 @@ place it applies, with the reason beside it:
 - .NET analyzers: `#pragma warning disable <id> // <reason>` above the one
   line and `#pragma warning restore <id>` below it, or
   `[SuppressMessage("<category>", "<id>", Justification = "<reason>")]` on the
-  one member;
+  one member (the same for IDE0051 and IDE0052);
+- dotnet format: `#pragma warning disable format // <reason>` above the lines
+  and `#pragma warning restore format` below them;
 - gitleaks: a `.gitleaks.toml` allowlist entry naming the one literal and why;
 - zizmor: `# zizmor: ignore[<audit>]` on the line, with the reason above it;
 - OSV-Scanner: an `[[IgnoredVulns]]` entry in `osv-scanner.toml` with a
