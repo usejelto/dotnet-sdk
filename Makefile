@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := test
-.PHONY: build test conformance conformance-run conformance-twice package verify-examples security
+.PHONY: build test conformance conformance-run conformance-twice package verify-examples security check
 
 # The shared quality targets (hooks, tools, secrets, osv, workflow-audit, sast)
 # arrive from the contracts repository as a checksummed snapshot; `make inputs`
@@ -51,5 +51,11 @@ package:
 verify-examples: package
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net8.0
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net10.0
+
+# The whole gate: what to run before a pull request, and what the Linux row of
+# CI runs; the Windows row repeats the platform-sensitive part. Conformance
+# twice runs beside it in CI on release or on request. The package has no
+# PackageReference and so no lockfile, which leaves OSV-Scanner nothing to read.
+check: test build verify-examples security
 
 security: secrets workflow-audit
