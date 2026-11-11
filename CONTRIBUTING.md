@@ -15,7 +15,7 @@ For installation and account help, see [SUPPORT.md](SUPPORT.md).
 
 ## Local development
 
-.NET SDK 10 (it builds the `net8.0` package; the tests run on .NET 8 and .NET 10, and the conformance host on .NET 10; install the .NET 8 runtime too), Make, Python 3.11 or later for release tooling, and the Go toolchain required by the contracts archive. Set `DOTNET=/absolute/path/to/dotnet` when the executable is not on PATH.
+.NET SDK 10.0.404 or a later 10.0.4xx patch, as `global.json` pins (it builds the `net8.0` package; the tests run on .NET 8 and .NET 10, and the conformance host on .NET 10; install the .NET 8 runtime too), Make, Python 3.11 or later for release tooling, and the Go toolchain required by the contracts archive. Set `DOTNET=/absolute/path/to/dotnet` when the executable is not on PATH.
 
 Fork and clone this repository, create a branch from `main`, and run commands
 from this component's root. The standalone checkout contains its build inputs;
