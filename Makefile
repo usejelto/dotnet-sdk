@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := test
-.PHONY: build test conformance conformance-run conformance-twice package verify-examples
+.PHONY: build test conformance conformance-run conformance-twice package verify-examples security
 
 # The shared quality targets (hooks, tools, secrets, osv, workflow-audit, sast)
 # arrive from the contracts repository as a checksummed snapshot; `make inputs`
@@ -51,3 +51,5 @@ package:
 verify-examples: package
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net8.0
 	DOTNET="$(DOTNET)" python3 verify-examples.py --framework net10.0
+
+security: secrets
