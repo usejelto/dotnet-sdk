@@ -73,6 +73,7 @@ overrides the location), and `make tools` installs them all ahead of time.
 
 | Target | Tool | What it checks |
 |---|---|---|
+| `make build`, `make test` | .NET analyzers | the recommended code-quality rules (`AnalysisLevel` `latest-recommended` in `Directory.Build.props`), every finding an error |
 | `make secrets` | gitleaks | the whole Git history for credentials |
 | `make workflow-audit` | actionlint, zizmor | workflow syntax, script injection, permissions and pinning |
 
@@ -80,6 +81,10 @@ When a check reports something, fix a real problem in the same change. A
 deliberate exception, or a finding the tool got wrong, is marked at the one
 place it applies, with the reason beside it:
 
+- .NET analyzers: `#pragma warning disable <id> // <reason>` above the one
+  line and `#pragma warning restore <id>` below it, or
+  `[SuppressMessage("<category>", "<id>", Justification = "<reason>")]` on the
+  one member;
 - gitleaks: a `.gitleaks.toml` allowlist entry naming the one literal and why;
 - zizmor: `# zizmor: ignore[<audit>]` on the line, with the reason above it;
 - OSV-Scanner: an `[[IgnoredVulns]]` entry in `osv-scanner.toml` with a

@@ -34,7 +34,7 @@ var tests = new (string Name, Action Run)[] {
         Check(State(box.Sdk).GetProperty("install_props").GetProperty("license").GetString() == "paid", "reset keeps properties");
         var rotated = box.Sdk.InstallId; box.Sdk.Dispose();
         using var resumed = new Engine(box.Path, server.Url, Pin); resumed.Initialize(Key); Check(resumed.InstallId == rotated, "restart identity");
-        resumed.Advance(3000); Check(State(resumed).GetProperty("last_heartbeat_day").GetString() == Wire.Decimal(BigInteger.Parse(Pin) / 86400000), "day index");
+        resumed.Advance(3000); Check(State(resumed).GetProperty("last_heartbeat_day").GetString() == Wire.Decimal(BigInteger.Parse(Pin, CultureInfo.InvariantCulture) / 86400000), "day index");
     }),
     ("a running engine sends the new UTC day's heartbeat without another init or exit (C3b)", () => {
         using var server = new Server();
@@ -114,7 +114,7 @@ var tests = new (string Name, Action Run)[] {
         var id = Guid.NewGuid().ToString("D");
         using (var storage = new Storage(box.Path, _ => {})) {
             Check(storage.Open(), "legacy storage open");
-            Check(storage.Save(new State { InstallId=id, InstallDueAt=Pin, LastHeartbeatDay=Wire.Decimal(BigInteger.Parse(Pin)/86400000) }), "legacy state save");
+            Check(storage.Save(new State { InstallId=id, InstallDueAt=Pin, LastHeartbeatDay=Wire.Decimal(BigInteger.Parse(Pin, CultureInfo.InvariantCulture)/86400000) }), "legacy state save");
             Check(storage.Sync([EventRecord.Create("install",Pin,"{}"u8.ToArray())],true), "legacy queue save");
         }
         var statePath = System.IO.Path.Combine(box.Path,"state.json");
@@ -172,7 +172,7 @@ var tests = new (string Name, Action Run)[] {
             start.Environment["JELTO_NOW"] = Pin;
             start.Environment["JELTO_DEBUG"] = "0";
             using var child = Process.Start(start)!;
-            if (!child.WaitForExit(2000)) { child.Kill(); throw new Exception("process-exit handler exceeded its budget"); }
+            if (!child.WaitForExit(2000)) { child.Kill(); throw new TimeoutException("process-exit handler exceeded its budget"); }
             Check(child.ExitCode == 0, "process-exit failure: " + child.StandardError.ReadToEnd());
             Check(File.Exists(System.IO.Path.Combine(path, "state.json")), "immediate exit lost initialization");
             Check(child.StandardOutput.ReadToEnd() == "" && child.StandardError.ReadToEnd() == "", "SDK printed without debug");
@@ -184,7 +184,7 @@ var tests = new (string Name, Action Run)[] {
         var culture = CultureInfo.CurrentCulture;
         try {
             CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
-            box.Sdk.Track("numbers", new Dictionary<string,object?>{{"decimal",29.90m},{"double",1.25},{"integer",BigInteger.Parse("9223372036854775808123")},{"truth",true}});
+            box.Sdk.Track("numbers", new Dictionary<string,object?>{{"decimal",29.90m},{"double",1.25},{"integer",BigInteger.Parse("9223372036854775808123", CultureInfo.InvariantCulture)},{"truth",true}});
             using var raw = JsonDocument.Parse("{\"raw\":29.90,\"large\":1e999}");
             box.Sdk.Track("raw", raw.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value.Clone()));
         } finally { CultureInfo.CurrentCulture = culture; }
@@ -197,7 +197,9 @@ var tests = new (string Name, Action Run)[] {
         box.Sdk.Onboarding("permissions", "fail", "no_driver");
         box.Sdk.Advance(6000);
         var names = server.Requests.SelectMany(r=>r.GetProperty("e").EnumerateArray()).Select(e=>e.GetProperty("n").GetString()).ToArray();
+#pragma warning disable CA1861 // The check runs once per test run; a static field would only move the expected names away from it.
         Check(names.SequenceEqual(new[]{"heartbeat","install","numbers","raw","onboarding:permissions"}), "invalid values leaked: "+string.Join(',',names));
+#pragma warning restore CA1861
         var payload = string.Join('\n',server.Bodies); Check(payload.Contains("29.90") && payload.Contains("9223372036854775808123") && payload.Contains("1e999"), "numbers rounded");
     }),
     ("BigInteger clock including negative UTC floor", () => {
@@ -330,7 +332,7 @@ var tests = new (string Name, Action Run)[] {
     ("stop.until is bounded to 30 days from receipt (wire §8, rev 0.26)", () => {
         using var server=new Server{Body="{\"stop\":{\"until\":4000000000,\"scope\":\"app\"}}"};
         using var far=new Box(server.Url,Pin); far.Sdk.Initialize(Key); far.Sdk.Track("x"); far.Sdk.Advance(6000);
-        var receipt=BigInteger.Parse(Pin)+6000;
+        var receipt=BigInteger.Parse(Pin, CultureInfo.InvariantCulture)+6000;
         Check(State(far.Sdk).GetProperty("stop_until").GetString()==Wire.Decimal(receipt+2592000000),"until not bounded to 30 days from receipt");
         server.Body="{\"stop\":{\"until\":1788134460,\"scope\":\"app\"}}";
         using var near=new Box(server.Url,Pin); near.Sdk.Initialize(Key); near.Sdk.Track("x"); near.Sdk.Advance(6000);
@@ -343,7 +345,7 @@ var tests = new (string Name, Action Run)[] {
         Check(watch.ElapsedMilliseconds<500,"disable waited for network"); Check(box.Sdk.InstallId=="","disable id");
         box.Sdk.Track("ignored"); Thread.Sleep(2200); Check(!Directory.EnumerateFileSystemEntries(box.Path).Any(),"stale response rewrote state");
         server.DelayMs=0;server.Body="{}";box.Sdk.Initialize(Key); Check(box.Sdk.InstallId!="","cannot reinitialize");
-        Check(State(box.Sdk).GetProperty("install_props").EnumerateObject().Count()==0,"disabled props returned");
+        Check(!State(box.Sdk).GetProperty("install_props").EnumerateObject().Any(),"disabled props returned");
     }),
     ("five-second timeout and bounded termination", () => {
         using var server=new Server{DelayMs=10000}; using var box=new Box(server.Url); box.Sdk.Initialize(Key); box.Sdk.SetProps(new Dictionary<string,string>{{"license","paid"}});

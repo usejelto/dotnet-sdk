@@ -8,6 +8,11 @@
     <Nullable>enable</Nullable>
     <LangVersion>12.0</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- The .NET code-quality analyzers at their recommended set, for the
+         analysis rules of the SDK in use; with TreatWarningsAsErrors every
+         finding fails the build. A deliberate exception is marked at its line
+         with #pragma warning disable or [SuppressMessage], with the reason. -->
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <DebugType>embedded</DebugType>

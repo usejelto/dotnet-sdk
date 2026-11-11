@@ -292,7 +292,9 @@ internal sealed class Engine : IDisposable
     internal void Barrier() => Safe(() => Invoke(() => Persist()));
     internal void Advance(long ms)
     {
+#pragma warning disable CA1512 // The message is the conformance host's `sleep` error reply; ThrowIfNegative would change its text.
         if (ms < 0) throw new ArgumentOutOfRangeException(nameof(ms));
+#pragma warning restore CA1512
         if (!ClockPinned) { Thread.Sleep(TimeSpan.FromMilliseconds(ms)); Barrier(); return; }
         Settle();
         Invoke(() => { lock (gate) clockPin += ms; });
