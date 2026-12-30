@@ -28,7 +28,8 @@ Replace `YOUR_PRODUCT_ID` with your product ID (for example `prd_8f3kq2m9x1`) an
 `desktop` with your app slug registered under **Settings → Installation → Apps**. Custom
 event names and property keys are discovered when Jelto first receives them; they do
 not need to be registered first. Initialize only after
-telemetry may start. The SDK creates a random install ID, sends a daily heartbeat and queues the
+telemetry may start. The SDK creates a random install ID, sends a heartbeat when the
+UTC day or the device's local day changes, and queues the
 install claim immediately on first initialization. One product/app per process. Optional named `app` and `endpoint`
 arguments select a registered slug and a custom ingest URL; otherwise the endpoint is
 `JELTO_ENDPOINT` or `https://in.jelto.io/v1/e`.
@@ -68,8 +69,12 @@ call `Initialize` to opt in again. Nothing is collected before initialization. D
 email addresses, IP addresses or a shared web/app identifier in event properties.
 
 Storage uses the current user's local application-data directory, partitioned by entry assembly,
-product and app slug. `JELTO_STATE_DIR` replaces the whole directory. Give each live process its
-own directory; another writer leaves analytics inactive. Disk failures are contained. The queue
+product and app slug. The slug is a label, not an identity: when a release adds, changes or removes
+it, the SDK moves the existing state along and the install stays the same install. It does so only
+when exactly one other slug has state and no running process uses it. If two apps share an entry
+assembly name, give the second its own assembly name or state directory; otherwise its first launch
+can take over the first app's install. `JELTO_STATE_DIR` replaces the whole directory. Give each live
+process its own directory; another writer leaves analytics inactive. Disk failures are contained. The queue
 is bounded to 1,000 events/1 MiB and drops oldest events first. A process-exit flush waits at most
 600 ms; abrupt exits rely on journal recovery at the next launch. Framework background adapters
 are outside this release. Supported process architectures are x64, arm64 and x86 where .NET

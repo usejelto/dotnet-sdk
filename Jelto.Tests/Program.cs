@@ -10,11 +10,16 @@ using Jelto;
 
 const string Key = "prd_conform001";
 const string Pin = "1788134400000";
+const string Closed = "http://127.0.0.1:1/v1/e";
+const string MondayEveningLA = "1793671200000"; // 2026-11-03T02:00Z, 18:00 the day before in Los Angeles
+const string TuesdayMorningLA = "1793725200000"; // 17:00Z the same UTC day, 09:00 there
 if (args.Contains("--exit-child"))
 {
     JeltoClient.Initialize(Key);
     return 0;
 }
+// The zone of the machine running the tests must not decide the local day.
+Environment.SetEnvironmentVariable("TZ", "UTC");
 var failures = 0;
 var tests = new (string Name, Action Run)[] {
     ("pre-init has no storage or identity", () => {
@@ -592,6 +597,141 @@ var tests = new (string Name, Action Run)[] {
             Check(State(recovered).GetProperty("last_app_version").GetString() == "B", "write failure baseline mismatch");
         }
     }),
+    ("a new local day inside one UTC day sends a heartbeat (C3c)", () => {
+        using var zone = new Zone("America/Los_Angeles"); using var box = new Box(pin: MondayEveningLA); box.Sdk.Initialize(Key);
+        CheckDays(box.Sdk, "20760", "20759"); box.Sdk.Dispose();
+        using (var tuesday = new Engine(box.Path, Closed, TuesdayMorningLA)) {
+            tuesday.Initialize(Key); CheckDays(tuesday, "20760", "20760");
+            Check(Heartbeats(tuesday).SequenceEqual([MondayEveningLA, TuesdayMorningLA]), "Tuesday's heartbeat missing or misdated");
+        }
+        using var later = new Engine(box.Path, Closed, "1793732400000"); later.Initialize(Key);
+        Check(Heartbeats(later).Length == 2, "a second heartbeat for the same day in both calendars");
+    }),
+    ("a running engine follows the local and the UTC midnight (C3c)", () => {
+        using var zone = new Zone("America/Los_Angeles"); using var box = new Box(pin: MondayEveningLA); box.Sdk.Initialize(Key);
+        box.Sdk.Advance(21599999); Check(Heartbeats(box.Sdk).Length == 1, "early heartbeat");
+        box.Sdk.Advance(1); Check(Heartbeats(box.Sdk).Last() == "1793692800000", "local midnight missed");
+        box.Sdk.Advance(57599999); Check(Heartbeats(box.Sdk).Length == 2, "repeated local day");
+        box.Sdk.Advance(1); Check(Heartbeats(box.Sdk).Last() == "1793750400000", "UTC midnight missed");
+        CheckDays(box.Sdk, "20761", "20760");
+        box.Sdk.Reset(); CheckDays(box.Sdk, "20761", "20760"); Check(Heartbeats(box.Sdk).Length == 1, "reset identity did not send one heartbeat");
+    }),
+    ("the local day uses the offset in force at the instant", () => {
+        using var zone = new Zone("America/Los_Angeles"); using var box = new Box(pin: "1793521800000"); box.Sdk.Initialize(Key);
+        box.Sdk.Advance(55800000); Check(Heartbeats(box.Sdk).Length == 2, "UTC midnight missed");
+        box.Sdk.Advance(27000000); Check(Heartbeats(box.Sdk).Length == 2, "summer offset kept after the clocks went back");
+        box.Sdk.Advance(1800000); Check(Heartbeats(box.Sdk).Length == 3, "local midnight in standard time missed");
+    }),
+    ("state without a local day sends nothing extra and is filled in", () => {
+        using var zone = new Zone("America/Los_Angeles"); using var box = new Box(pin: MondayEveningLA); Seed(box.Path, "1.0.0", lastDay: "20760");
+        box.Sdk.Initialize(Key); CheckDays(box.Sdk, "20760", "20759"); Check(Heartbeats(box.Sdk).Length == 0, "an SDK update alone sent a heartbeat"); box.Sdk.Dispose();
+        using var tuesday = new Engine(box.Path, Closed, TuesdayMorningLA); tuesday.Initialize(Key);
+        Check(Heartbeats(tuesday).Length == 1, "the filled-in day was not kept");
+    }),
+    ("a running engine notices a changed time zone without touching the host's zone cache", () => {
+        using var zone = new Zone("America/Los_Angeles"); using var box = new Box(pin: MondayEveningLA); box.Sdk.Initialize(Key); _ = box.Sdk.InstallId;
+        var hostZone = TimeZoneInfo.Local;
+        Environment.SetEnvironmentVariable("TZ", "Asia/Tokyo"); box.Sdk.Advance(0);
+        Check(Heartbeats(box.Sdk).Length == 2, "changed zone unnoticed"); CheckDays(box.Sdk, "20760", "20760");
+        box.Sdk.Advance(0); Check(Heartbeats(box.Sdk).Length == 2, "changed zone sent twice");
+        Check(ReferenceEquals(hostZone, TimeZoneInfo.Local), "the host's cached zone was replaced");
+    }),
+    ("device offset: system zone, empty and unknown TZ, instants outside the calendar", () => {
+        var now = DateTimeOffset.UtcNow; var ms = new BigInteger(now.ToUnixTimeMilliseconds());
+        using (new Zone(null)) { TimeZoneInfo.ClearCachedData(); Check(DeviceZone.OffsetMs(ms, false) == (long)TimeZoneInfo.Local.GetUtcOffset(now).TotalMilliseconds, "system zone offset"); }
+        TimeZoneInfo.ClearCachedData();
+        using (new Zone(":")) Check(DeviceZone.OffsetMs(ms, true) == 0, "empty TZ is UTC"); // .NET 8 cannot set a variable to ""
+        using (new Zone("Asia/Tokyo")) {
+            Check(DeviceZone.OffsetMs(ms, true) == 32400000, "named zone");
+            foreach (var far in new[] { BigInteger.Parse("922337203685477580812345", CultureInfo.InvariantCulture), long.MaxValue, long.MinValue })
+                Check(DeviceZone.OffsetMs(far, true) == 0, "an instant without a calendar date has an offset");
+        }
+    }),
+    ("a stopped install stays unclaimed and the same event follows the probe (C4e)", () => {
+        using var server = new Server { Body = Stopped(1788138000) }; using var box = new Box(server.Url, Pin); box.Sdk.Initialize(Key);
+        box.Sdk.Advance(3000); box.Sdk.Advance(1800000);
+        Check(server.Bodies.Count == 1, "sent during the stop"); Check(!State(box.Sdk).GetProperty("install_claimed").GetBoolean(), "a stopped install was claimed");
+        Check(Events(box.Sdk).Single().GetProperty("n").GetString() == "install", "only the install is kept");
+        server.Body = "{}"; box.Sdk.Advance(1800000);
+        Check(Sent(server).SequenceEqual(["heartbeat,install", "heartbeat", "install"]), "probe and install order: " + string.Join('|', Sent(server)));
+        Check(Installs(server).Distinct().Count() == 1, "the resent install changed"); Check(State(box.Sdk).GetProperty("install_claimed").GetBoolean(), "accepted install unclaimed");
+    }),
+    ("a stopped install survives a relaunch (C4e)", () => {
+        using var server = new Server { Body = Stopped(1788138000) }; using var box = new Box(server.Url, Pin); box.Sdk.Initialize(Key); box.Sdk.Advance(3000); box.Sdk.Dispose();
+        server.Body = "{}";
+        foreach (var at in new[] { "1788141600000", "1788145200000" }) { using var next = new Engine(box.Path, server.Url, at); next.Initialize(Key); next.Advance(3000); Check(State(next).GetProperty("install_claimed").GetBoolean(), "claim"); }
+        Check(Sent(server).SequenceEqual(["heartbeat,install", "heartbeat", "install"]), "relaunch order: " + string.Join('|', Sent(server)));
+        Check(Installs(server).Distinct().Count() == 1, "the relaunch replaced the install");
+    }),
+    ("a stopped answer without a future stop never loops (C4e)", () => {
+        using var server = new Server { Body = Stopped(null) }; using var box = new Box(server.Url, Pin); box.Sdk.Initialize(Key);
+        box.Sdk.Advance(3000); box.Sdk.Advance(3600000); Check(server.Bodies.Count == 1, "the kept install caused a request");
+        box.Sdk.Track("x"); box.Sdk.Advance(5000); box.Sdk.Advance(3600000); server.Body = "{}"; box.Sdk.Track("y"); box.Sdk.Advance(5000);
+        Check(Sent(server).SequenceEqual(["heartbeat,install", "install,x", "install,y"]), "suspended account: " + string.Join('|', Sent(server)));
+        foreach (var until in new[] { 1788134340L, 1788134403L }) {
+            using var past = new Server { Body = Stopped(until) }; using var ahead = new Box(past.Url, Pin); ahead.Sdk.Initialize(Key);
+            ahead.Sdk.Advance(3000); ahead.Sdk.Advance(3600000);
+            Check(Sent(past).SequenceEqual(["heartbeat,install", "heartbeat"]), "past stop: " + string.Join('|', Sent(past)));
+        }
+    }),
+    ("an install rejected for its content is still claimed (C4e)", () => {
+        foreach (var body in new[] { "{\"rejected\":[{\"i\":1,\"reason\":\"invalid_field\"}]}", "{\"rejected\":[{\"i\":0,\"reason\":\"stopped\"}]}", "{\"rejected\":[{\"i\":1,\"reason\":\"not_yet_invented\"}]}" }) {
+            using var server = new Server { Body = body }; using var box = new Box(server.Url, Pin); box.Sdk.Initialize(Key); box.Sdk.Advance(3000);
+            Check(State(box.Sdk).GetProperty("install_claimed").GetBoolean() && Events(box.Sdk).Length == 0, "not settled by " + body);
+        }
+    }),
+    ("adding, changing and removing the app slug keeps the install", () => {
+        using var root = new Root(); string? id = null; string? install = null; var version = 1;
+        foreach (var slug in new[] { null, "mac", "desktop", null }) {
+            using var sdk = root.Launch(slug, version++ + ".0.0"); id ??= sdk.InstallId; Check(sdk.InstallId == id && id != "", "slug change rotated the identity");
+            var queue = Events(sdk); install ??= queue.Single(e => e.GetProperty("n").GetString() == "install").GetProperty("id").GetString();
+            Check(queue.Single(e => e.GetProperty("n").GetString() == "install").GetProperty("id").GetString() == install, "queue lost or install repeated");
+            Check(queue.Count(e => e.GetProperty("n").GetString() == "app_updated") == version - 2, "version baseline lost");
+            Check(File.Exists(System.IO.Path.Combine(root.Folder(slug), "state.json")), "state did not follow the slug");
+        }
+        Check(Directory.EnumerateFiles(root.Path, "state.json", SearchOption.AllDirectories).Count() == 1, "a second identity was left behind");
+    }),
+    ("two apps that share an assembly keep their own state", () => {
+        using var root = new Root(); using var first = root.Launch("reader"); var one = first.InstallId;
+        using var second = root.Launch("writer"); var two = second.InstallId; Check(two != "" && two != one, "adopted a running app");
+        first.Dispose(); second.Dispose();
+        using (var third = root.Launch("viewer")) Check(third.InstallId != "" && third.InstallId != one && third.InstallId != two, "adopted one of several");
+        using (var again = root.Launch("reader")) { Check(again.InstallId == one, "first app changed"); again.Disable(); again.Initialize(Key, "reader"); Check(again.InstallId != one && again.InstallId != two, "opting in again kept or adopted an identity"); }
+        using var writer = root.Launch("writer"); Check(writer.InstallId == two, "second app changed");
+    }),
+    ("opting in again never adopts another app's identity", () => {
+        using var root = new Root(); string b;
+        using (var a = root.Launch("reader")) { _ = a.InstallId; using var other = root.Launch("writer"); b = other.InstallId; a.Disable(); }
+        using var back = root.Launch("reader"); Check(back.InstallId != "" && back.InstallId != b, "a disabled app adopted its sibling");
+    }),
+    ("a corrupt sibling is not adopted and another product key is out of reach", () => {
+        using var root = new Root(); using (var a = root.Launch("reader")) _ = a.InstallId;
+        using (var other = root.Launch("writer", key: "prd_conform002")) Check(other.InstallId != "", "other product");
+        File.WriteAllText(System.IO.Path.Combine(root.Folder("reader"), "state.json"), "{}");
+        using var c = root.Launch("viewer"); Check(c.InstallId != "" && Events(c).Count(e => e.GetProperty("n").GetString() == "install") == 1, "fresh install expected");
+    }),
+    ("a file held for a moment does not cost the identity or the queue", () => {
+        foreach (var held in new[] { "queue.jsonl", "state.json" }) {
+            using var root = new Root(); string id; using (var old = root.Launch(null)) { id = old.InstallId; old.Track("kept"); old.Barrier(); }
+            var failures = 3;
+            using (var moved = new Storage(root.Folder("mac"), _ => {}, path => { if (path.EndsWith(held, StringComparison.Ordinal) && failures-- > 0) throw new IOException("sharing violation"); }, true)) Check(moved.Open(), "gave up on " + held);
+            using var sdk = root.Launch("mac"); Check(sdk.InstallId == id && Events(sdk).Any(e => e.GetProperty("n").GetString() == "kept"), "lost while " + held + " was held");
+        }
+    }),
+    ("an interrupted move keeps the identity and the queue", () => {
+        foreach (var blocked in new[] { "queue.jsonl", "state.json" }) {
+            using var root = new Root(); string id; using (var old = root.Launch(null)) { id = old.InstallId; old.Track("kept"); old.Barrier(); }
+            using (var crashed = new Storage(root.Folder("mac"), _ => {}, path => { if (path.EndsWith(blocked, StringComparison.Ordinal)) throw new IOException("crash"); }, true)) Check(!crashed.Open(), "started over instead of waiting for the old state");
+            using var sdk = root.Launch("mac"); Check(sdk.InstallId == id, "identity lost when interrupted before " + blocked);
+            Check(Events(sdk).Any(e => e.GetProperty("n").GetString() == "kept"), "queue lost when interrupted before " + blocked);
+        }
+    }),
+    ("an updated app waits for the old version to exit before adopting", () => {
+        using var root = new Root(); string id; using (var old = root.Launch(null)) id = old.InstallId;
+        using var held = new Storage(root.Folder(null), _ => {}); Check(held.Open(), "hold the old folder");
+        var release = Task.Run(() => { Thread.Sleep(200); held.Dispose(); });
+        using var sdk = root.Launch("mac"); Check(sdk.InstallId == id, "a short overlap with the old version made a new install"); release.Wait();
+    }),
     ("C11: 10,000 calls over 10 seconds, accounted memory and p99", () => {
         using var box=new Box(pin:Pin);box.Sdk.Initialize(Key);_=box.Sdk.InstallId;
         for(var i=0;i<100;i++)box.Sdk.Track("warmup");
@@ -617,6 +757,20 @@ static void Check(bool condition, string message) { if (!condition) throw new In
 static object AdmissionGate(Engine sdk) => typeof(Engine).GetField("gate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(sdk)!;
 static JsonElement State(Engine sdk) { using var doc = JsonDocument.Parse(sdk.Export()); return doc.RootElement.Clone(); }
 static JsonElement[] Events(Engine sdk) => State(sdk).GetProperty("queue").GetProperty("events").EnumerateArray().ToArray();
+static string[] Heartbeats(Engine sdk) => Events(sdk).Where(e => e.GetProperty("n").GetString() == "heartbeat").Select(e => e.GetProperty("t").GetString()!).ToArray();
+static void CheckDays(Engine sdk, string utc, string local)
+{
+    var state = State(sdk); var actual = (state.GetProperty("last_heartbeat_day").GetString(), state.GetProperty("last_heartbeat_local_day").GetString());
+    Check(actual == (utc, local), "heartbeat days " + actual);
+}
+static void Seed(string path, string version, string lastDay)
+{
+    using var storage = new Storage(path, _ => { }); Check(storage.Open(), "open seed storage");
+    Check(storage.Save(new State { InstallId = Guid.NewGuid().ToString("D"), InstallClaimed = true, LastAppVersion = version, LastHeartbeatDay = lastDay }), "seed state");
+}
+static string Stopped(long? until) => "{\"rejected\":[{\"i\":0,\"reason\":\"stopped\"},{\"i\":1,\"reason\":\"stopped\"}]" + (until is null ? "}" : ",\"stop\":{\"until\":" + until + ",\"scope\":\"app\"}}");
+static string[] Sent(Server server) => server.Requests.Select(r => string.Join(',', r.GetProperty("e").EnumerateArray().Select(e => e.GetProperty("n").GetString()))).ToArray();
+static string[] Installs(Server server) => server.Requests.SelectMany(r => r.GetProperty("e").EnumerateArray()).Where(e => e.GetProperty("n").GetString() == "install").Select(e => e.GetRawText()).ToArray();
 static void Wait(Func<bool> predicate, int millis) { var until = Environment.TickCount64 + millis; while (!predicate()) { if (Environment.TickCount64 >= until) throw new TimeoutException(); Thread.Sleep(10); } }
 
 internal static class Uuid { internal static int Version(this Guid id) => Convert.ToInt32(id.ToString("D")[14].ToString(), 16); }
@@ -626,6 +780,23 @@ internal sealed class Box : IDisposable
     internal Engine Sdk { get; }
     internal Box(string? endpoint = null, string? pin = null, string? platform = null, string? appVersion = null, Action<string>? beforeStorageReplace = null) => Sdk = new(Path, endpoint ?? "http://127.0.0.1:1/v1/e", pin, platform, appVersion, beforeStorageReplace);
     public void Dispose() { Sdk.Dispose(); try { Directory.Delete(Path, true); } catch { } }
+}
+internal sealed class Zone : IDisposable
+{
+    private readonly string? before = Environment.GetEnvironmentVariable("TZ");
+    internal Zone(string? name) => Environment.SetEnvironmentVariable("TZ", name);
+    public void Dispose() => Environment.SetEnvironmentVariable("TZ", before);
+}
+internal sealed class Root : IDisposable
+{
+    internal string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jelto-dotnet-root-" + Guid.NewGuid());
+    internal string Folder(string? slug) => Storage.DefaultDirectory("prd_conform001", slug, "macos", Path);
+    internal Engine Launch(string? slug, string version = "1.0.0", string key = "prd_conform001")
+    {
+        var sdk = new Engine(null, "http://127.0.0.1:1/v1/e", "1788134400000", "macos", version, stateRoot: Path);
+        sdk.Initialize(key, slug); return sdk;
+    }
+    public void Dispose() { try { Directory.Delete(Path, true); } catch { } }
 }
 internal sealed class Server : IDisposable
 {

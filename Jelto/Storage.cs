@@ -13,6 +13,7 @@ internal sealed class State
     public EventRecord? PendingUpdate { get; set; }
     public bool PendingUpdateDiscarded { get; set; }
     public string? LastHeartbeatDay { get; set; }
+    public string? LastHeartbeatLocalDay { get; set; }
     public bool InstallClaimed { get; set; }
     public string? InstallDueAt { get; set; }
     public string? InstallFirstTry { get; set; }
@@ -23,6 +24,11 @@ internal sealed class State
     public bool StopProbeDue { get; set; }
     public EventRecord? Probe { get; set; }
     public string[] RetryIds { get; set; } = [];
+
+    // A state written before the local day was kept has no local key. That counts as the same local
+    // day, so updating the SDK alone sends no extra heartbeat.
+    internal bool HeartbeatDue((string Utc, string Local) days) => LastHeartbeatDay != days.Utc || (LastHeartbeatLocalDay ?? days.Local) != days.Local;
+    internal void RecordHeartbeat((string Utc, string Local) days) => (LastHeartbeatDay, LastHeartbeatLocalDay) = days;
 }
 
 internal sealed record EventMetadata(string AppVersion, string OS, string OSVersion, string Arch, string? App, string? ClientVersion);
@@ -145,8 +151,11 @@ internal sealed class EventBuffer
     internal void Clear() { lock (gate) { events.Clear(); bytes = 0; watchedId = null; watchedEvicted = false; } }
 }
 
-internal sealed class Storage(string directory, Action<string> log, Action<string>? beforeReplace = null) : IDisposable
+internal sealed class Storage(string directory, Action<string> log, Action<string>? beforeReplace = null, bool adoptSibling = false) : IDisposable
 {
+    private const string LockName = "writer.lock", StateName = "state.json", QueueName = "queue.jsonl";
+    // An updater often starts the new version before the old one has finished its exit flush.
+    private const int AdoptWaitMs = 1000;
     // POSIX-only: the state directory is 0700 and every file within it is 0600, re-asserted
     // even when the directory or a file already existed (an upgrade from a looser mode).
     private const UnixFileMode DirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -155,11 +164,11 @@ internal sealed class Storage(string directory, Action<string> log, Action<strin
     private readonly HashSet<string> persisted = new(StringComparer.Ordinal);
     private long journalBytes;
     internal string DirectoryPath => directory;
-    internal string StatePath => Path.Combine(directory, "state.json");
-    internal string QueuePath => Path.Combine(directory, "queue.jsonl");
-    internal static string DefaultDirectory(string key, string? slug, string os)
+    internal string StatePath => Path.Combine(directory, StateName);
+    internal string QueuePath => Path.Combine(directory, QueueName);
+    internal static string DefaultDirectory(string key, string? slug, string os, string? root = null)
     {
-        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        root ??= Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(root)) throw new IOException("local application data unavailable");
         var assembly = Assembly.GetEntryAssembly()?.GetName().Name ?? "desktop";
         var component = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(assembly))).ToLowerInvariant()[..24];
@@ -175,47 +184,115 @@ internal sealed class Storage(string directory, Action<string> log, Action<strin
     {
         try
         {
+            // Disable empties the directory and leaves it behind. Opting in again there is a new
+            // identity, never another app's.
+            var mayAdopt = adoptSibling && !File.Exists(StatePath) && (!Directory.Exists(directory) || File.Exists(Path.Combine(directory, LockName)));
             if (!OperatingSystem.IsWindows())
             {
                 Directory.CreateDirectory(directory, DirMode);
                 // Re-assert the mode even on a pre-existing directory, so an upgrade from an
                 // earlier, looser SDK version closes the exposure on the next launch.
                 File.SetUnixFileMode(directory, DirMode);
-                foreach (var name in new[] { "writer.lock", "state.json", "queue.jsonl" })
+                foreach (var name in new[] { LockName, StateName, QueueName })
                 {
                     var path = Path.Combine(directory, name);
                     if (File.Exists(path)) File.SetUnixFileMode(path, FileModeRW);
                 }
             }
             else Directory.CreateDirectory(directory);
-            lease = OpenFile(Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            lease = Lock(directory);
+            if (mayAdopt) AdoptSibling();
             return true;
         }
         catch { log("storage unavailable or already in use; SDK inactive"); return false; }
     }
+    private static FileStream Lock(string path) => OpenFile(Path.Combine(path, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    // The slug is part of the default path but not of the identity. When it changes, the state moves
+    // along. Both directories stay locked during the move, and the state file moves last. Whatever
+    // stops the move before that repeats the whole step on the next launch: a move that keeps
+    // failing leaves this run inactive, because a new identity here would end the old one.
+    private void AdoptSibling()
+    {
+        string[] siblings;
+        try
+        {
+            siblings = Directory.EnumerateDirectories(Path.GetDirectoryName(directory)!, "*", new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint })
+                .Where(path => Path.GetFileName(path) != Path.GetFileName(directory) && HasIdentity(path)).Take(2).ToArray();
+        }
+        catch { log("could not look for state stored under another app slug"); return; }
+        if (siblings.Length != 1) return;
+        var from = siblings[0];
+        using var held = LockWithin(from, AdoptWaitMs);
+        if (held is null) { log("the state stored under another app slug is in use; starting a new install"); return; }
+        if (!HasIdentity(from)) return;
+        foreach (var name in new[] { QueueName, StateName })
+        {
+            var source = Path.Combine(from, name);
+            if (File.Exists(source)) MoveWithin(source, Path.Combine(directory, name), AdoptWaitMs);
+        }
+        log("took over the state stored under another app slug");
+    }
+    // A virus scanner or a backup can hold a file open for a moment.
+    private void MoveWithin(string source, string target, int milliseconds)
+    {
+        var deadline = Environment.TickCount64 + milliseconds;
+        while (true)
+        {
+            try
+            {
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(source, FileModeRW);
+                beforeReplace?.Invoke(target);
+                File.Move(source, target, true);
+                return;
+            }
+            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+    private static bool HasIdentity(string path)
+    {
+        try { var file = Path.Combine(path, StateName); _ = ReadState(file); return new FileInfo(file).LinkTarget is null; } catch { return false; }
+    }
+    private static FileStream? LockWithin(string path, int milliseconds)
+    {
+        var deadline = Environment.TickCount64 + milliseconds;
+        while (true)
+        {
+            try { return Lock(path); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (Environment.TickCount64 >= deadline) return null;
+                Thread.Sleep(25);
+            }
+        }
+    }
+    private static State ReadState(string path)
+    {
+        if (new FileInfo(path).Length > 131072) throw new IOException();
+        var state = JsonSerializer.Deserialize<State>(File.ReadAllBytes(path)) ?? new();
+        if (!Guid.TryParseExact(state.InstallId, "D", out var id) || id == Guid.Empty || state.InstallId[14] != '4') throw new JsonException();
+        if (state.InstallOrigin is not ("new" or "existing" or "unknown")) state.InstallOrigin = "unknown";
+        if (state.InstallProps is null || state.InstallProps.Count > 20 || state.InstallProps.Any(p => !Wire.PropKey().IsMatch(p.Key) || p.Value is null || !Wire.InstallValue().IsMatch(p.Value))) throw new JsonException();
+        state.InstallProps.Remove("install_origin");
+        foreach (var instant in new[] { state.LastHeartbeatDay, state.LastHeartbeatLocalDay, state.InstallDueAt, state.InstallFirstTry, state.BackoffNextAt, state.StopUntil })
+            if (instant is not null && Wire.Instant(instant) is null) throw new JsonException();
+        if (state.BackoffStepMs is < 0 or > 3600000) throw new JsonException();
+        if (state.Probe is not null) state.Probe = EventRecord.Parse(state.Probe.Data);
+        if (state.LastAppVersion is not null && Wire.KnownAppVersion(state.LastAppVersion) is null) state.LastAppVersion = null;
+        if (state.PendingUpdate is not null)
+        {
+            state.PendingUpdate = EventRecord.Parse(state.PendingUpdate.Data);
+            if (state.PendingUpdate is null || state.PendingUpdate.Name != "app_updated" || state.PendingUpdate.Metadata?.AppVersion != state.LastAppVersion) throw new JsonException();
+        }
+        if (state.RetryIds is null || state.RetryIds.Length > 100 || state.RetryIds.Any(id => !Guid.TryParseExact(id, "D", out _))) throw new JsonException();
+        return state;
+    }
     internal State Load(EventBuffer queue)
     {
         State state;
-        try
-        {
-            if (new FileInfo(StatePath).Length > 131072) throw new IOException();
-            state = JsonSerializer.Deserialize<State>(File.ReadAllBytes(StatePath)) ?? new();
-            if (!Guid.TryParseExact(state.InstallId, "D", out var id) || id == Guid.Empty || state.InstallId[14] != '4') throw new JsonException();
-            if (state.InstallOrigin is not ("new" or "existing" or "unknown")) state.InstallOrigin = "unknown";
-            if (state.InstallProps is null || state.InstallProps.Count > 20 || state.InstallProps.Any(p => !Wire.PropKey().IsMatch(p.Key) || p.Value is null || !Wire.InstallValue().IsMatch(p.Value))) throw new JsonException();
-            state.InstallProps.Remove("install_origin");
-            foreach (var instant in new[] { state.LastHeartbeatDay, state.InstallDueAt, state.InstallFirstTry, state.BackoffNextAt, state.StopUntil })
-                if (instant is not null && Wire.Instant(instant) is null) throw new JsonException();
-            if (state.BackoffStepMs is < 0 or > 3600000) throw new JsonException();
-            if (state.Probe is not null) state.Probe = EventRecord.Parse(state.Probe.Data);
-            if (state.LastAppVersion is not null && Wire.KnownAppVersion(state.LastAppVersion) is null) state.LastAppVersion = null;
-            if (state.PendingUpdate is not null)
-            {
-                state.PendingUpdate = EventRecord.Parse(state.PendingUpdate.Data);
-                if (state.PendingUpdate is null || state.PendingUpdate.Name != "app_updated" || state.PendingUpdate.Metadata?.AppVersion != state.LastAppVersion) throw new JsonException();
-            }
-            if (state.RetryIds is null || state.RetryIds.Length > 100 || state.RetryIds.Any(id => !Guid.TryParseExact(id, "D", out _))) throw new JsonException();
-        }
+        try { state = ReadState(StatePath); }
         catch { state = new(); log("state missing or corrupt; creating a fresh install identity"); }
         // A replayed intent may be evicted by calls already admitted during init.
         // Remember that cap decision until recovery can durably retire the intent.
@@ -314,7 +391,7 @@ internal sealed class Storage(string directory, Action<string> log, Action<strin
     internal void Wipe()
     {
         Dispose(); persisted.Clear(); journalBytes = 0;
-        foreach (var name in new[] { "queue.jsonl", "queue.jsonl.tmp", "state.json", "state.json.tmp", "writer.lock" })
+        foreach (var name in new[] { QueueName, QueueName + ".tmp", StateName, StateName + ".tmp", LockName })
         {
             try { File.Delete(Path.Combine(directory, name)); }
             catch { log("could not remove SDK state file"); }

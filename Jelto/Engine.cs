@@ -14,7 +14,7 @@ internal sealed class Engine : IDisposable
     private readonly Queue<Action> commands = new();
     private readonly EventBuffer events = new();
     private readonly Transport transport = new();
-    private readonly string? stateOverride, environmentEndpoint, mock, versionOverride;
+    private readonly string? stateOverride, stateRoot, environmentEndpoint, mock, versionOverride;
     private readonly string? platformOverride;
     private readonly string? appVersionOverride;
     private readonly Action<string>? beforeStorageReplace;
@@ -31,6 +31,9 @@ internal sealed class Engine : IDisposable
     private EventMetadata? metadata;
     private BigInteger? clockPin, initAt, trackAt;
     private bool pending, installEnqueuedThisRun;
+    // The queued install was last answered `stopped`. It then waits for the probe, or for a batch
+    // something else causes, instead of asking for a request of its own.
+    private bool installHeld;
     private Flight? flight;
     private CancellationTokenSource? requestCancellation;
     private bool debug;
@@ -39,8 +42,9 @@ internal sealed class Engine : IDisposable
     internal bool ClockPinned { get { lock (gate) return clockPin.HasValue; } }
     internal string InstallId { get { Barrier(); lock (gate) return id; } }
 
-    internal Engine(string? stateDir = null, string? endpointOverride = null, string? pin = null, string? platform = null, string? appVersion = null, Action<string>? beforeStorageReplace = null)
+    internal Engine(string? stateDir = null, string? endpointOverride = null, string? pin = null, string? platform = null, string? appVersion = null, Action<string>? beforeStorageReplace = null, string? stateRoot = null)
     {
+        this.stateRoot = stateRoot;
         stateOverride = stateDir ?? Environment.GetEnvironmentVariable("JELTO_STATE_DIR");
         environmentEndpoint = endpointOverride ?? Environment.GetEnvironmentVariable("JELTO_ENDPOINT");
         mock = Environment.GetEnvironmentVariable("JELTO_MOCK");
@@ -65,6 +69,7 @@ internal sealed class Engine : IDisposable
         var day = BigInteger.DivRem(now, 86400000, out var rem);
         return Wire.Decimal(rem < 0 ? day - 1 : day);
     }
+    private (string Utc, string Local) Days(BigInteger now) => (Day(now), Day(now + DeviceZone.OffsetMs(now, ClockPinned)));
     internal void Initialize(string product, string? app = null, string? url = null, InstallOrigin installOrigin = InstallOrigin.Unknown) => Safe(() => {
         lock (gate)
         {
@@ -139,8 +144,8 @@ internal sealed class Engine : IDisposable
             // identity is committed; the checkpoint here is explicitly empty.
             if (storage?.Sync([], true) != true) { Inactive("could not clear queue for reset; SDK inactive"); return; }
             var props = state.InstallProps;
-            state = new() { InstallProps = props, LastAppVersion = knownAppVersion }; installEnqueuedThisRun = false;
-            CreateIdentity(Now()); state.LastHeartbeatDay = Day(Now()); AddHeartbeat();
+            state = new() { InstallProps = props, LastAppVersion = knownAppVersion }; installEnqueuedThisRun = installHeld = false;
+            CreateIdentity(Now()); state.RecordHeartbeat(Days(Now())); AddHeartbeat();
             if (!Save()) { Inactive("could not persist reset identity; SDK inactive"); return; }
             pending = true; Persist(true);
         });
@@ -177,16 +182,18 @@ internal sealed class Engine : IDisposable
         if (version == "") version = null;
         else if (version.Length > 32 || !Wire.Version().IsMatch(version)) { Log("client version does not match ^[a-z]+/[0-9A-Za-z.+-]{1,24}$; `v` is omitted"); version = null; }
         lock (gate) metadata = new(appVersion, os, osVersion, arch, slug, version);
-        storage = new Storage(stateOverride ?? Storage.DefaultDirectory(key, slug, os), Log, beforeStorageReplace);
+        storage = new Storage(stateOverride ?? Storage.DefaultDirectory(key, slug, os, stateRoot), Log, beforeStorageReplace, adoptSibling: stateOverride is null);
         if (!storage.Open()) { storage.Dispose(); storage = null; Inactive("storage unavailable; SDK inactive"); return; }
         // Recovery inserts historical records before newly admitted calls in the same bounded buffer.
         state = storage.Load(events);
         events.StampMissing(metadata);
-        installEnqueuedThisRun = events.Contains("install");
+        installEnqueuedThisRun = events.Contains("install"); installHeld = false;
         CreateIdentity(now, installOrigin);
         if (!Save()) { Inactive("could not persist install claim; SDK inactive"); return; }
         if (!ObserveVersion(now)) { Inactive("could not commit app version observation; SDK inactive"); return; }
-        if (state.LastHeartbeatDay != Day(now)) { state.LastHeartbeatDay = Day(now); AddHeartbeat(true); }
+        var today = Days(now);
+        if (state.HeartbeatDue(today)) { state.RecordHeartbeat(today); AddHeartbeat(true); }
+        else state.LastHeartbeatLocalDay ??= today.Local;
         initAt = now + 2000;
         QueueInstall(now, true);
         Save(); Persist(true);
@@ -370,14 +377,15 @@ internal sealed class Engine : IDisposable
             flight = null;
             if (completed.Generation == generation) Answer(completed, completed.Task.GetAwaiter().GetResult(), now);
         }
-        // C3b: a running SDK sends each new UTC day's heartbeat without another init, or an
-        // app left open across midnight counts only on the days it was launched. Queued ahead
+        // C3b: a running SDK sends each new UTC or local day's heartbeat without another init, or
+        // an app left open across midnight counts only on the days it was launched. Queued ahead
         // of the stop and retry gates, which govern sending; sent like the install, so a
         // pending two-second initial flush still carries it (C7). The wake is NextDelay's 60 s
         // cap, not a midnight deadline: a wait can pause while the machine sleeps.
-        if (state.LastHeartbeatDay != Day(now))
+        var today = Days(now);
+        if (state.HeartbeatDue(today))
         {
-            state.LastHeartbeatDay = Day(now);
+            state.RecordHeartbeat(today);
             Add(EventRecord.Create("heartbeat", Wire.Decimal(now), "{}"u8.ToArray(), true, metadata));
             if (initAt is null) pending = true;
             Save();
@@ -497,12 +505,22 @@ internal sealed class Engine : IDisposable
             state.BackoffStepMs = Math.Min(step * 2, 3600000); state.BackoffNextAt = Wire.Decimal(now + wait + 1);
             pending = true; Log($"retry in {wait} ms; status={outcome.Status}"); Save(); return;
         }
+        var stopped = StoppedIndexes(outcome.Body);
         if (!sent.Probe)
         {
             state.RetryIds = [];
-            events.Remove(sent.Events.Select(e => e.Id).ToHashSet(StringComparer.Ordinal)); dirty = true;
-            if (outcome.Status == 202 && sent.Events.Any(e => e.Name == "install")) state.InstallClaimed = true;
+            var settled = sent.Events.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+            for (var i = 0; outcome.Status == 202 && i < sent.Events.Length; i++)
+            {
+                if (sent.Events[i].Name != "install") continue;
+                // A stopped install was not stored, and the same event is accepted once the stop
+                // ends, so it stays queued and unclaimed.
+                installHeld = stopped.Contains(i);
+                if (installHeld) settled.Remove(sent.Events[i].Id); else state.InstallClaimed = true;
+            }
+            events.Remove(settled); dirty = true;
         }
+        else if (outcome.Status == 202) installHeld = stopped.Contains(0); // The probe answers for the install that waited on it.
         state.BackoffStepMs = 0; state.BackoffNextAt = null;
         if (sent.Probe) { state.StopProbeDue = false; state.Probe = null; }
         if (outcome.Status != 202) Log($"batch dropped: status={outcome.Status}{(outcome.Status == 402 ? " payment_required" : "")}; final, not retried");
@@ -518,14 +536,33 @@ internal sealed class Engine : IDisposable
                 {
                     // Wire §8 (rev 0.26): never park more than 30 days past receipt of the response.
                     var bound = now + 2592000000L;
-                    if (seconds * 1000 > bound) Log("stop.until exceeds the 30 day ceiling; clamped");
-                    state.StopUntil = Wire.Decimal(BigInteger.Min(seconds * 1000, bound)); state.StopProbeDue = true; state.Probe = null;
-                    Log("kill switch: no request until " + state.StopUntil + " ms, scope app");
+                    // The probe is owed once per stop. Owing another for its own answer would never
+                    // end on a device whose clock runs ahead.
+                    if (sent.Probe && seconds * 1000 <= now) Log("stop.until is already past; no further probe is owed");
+                    else
+                    {
+                        if (seconds * 1000 > bound) Log("stop.until exceeds the 30 day ceiling; clamped");
+                        state.StopUntil = Wire.Decimal(BigInteger.Min(seconds * 1000, bound)); state.StopProbeDue = true; state.Probe = null;
+                        Log("kill switch: no request until " + state.StopUntil + " ms, scope app");
+                    }
                 }
             }
         }
         catch { if (outcome.Body.Length > 0) Log("response body is not usable JSON"); }
-        pending = events.Size.Count > 0; Save(); Persist();
+        // A held install does not ask for another batch.
+        pending = events.Size.Count > (installHeld && events.Contains("install") ? 1 : 0); Save(); Persist();
+    }
+    private static HashSet<int> StoppedIndexes(byte[] body)
+    {
+        var indexes = new HashSet<int>();
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            foreach (var item in doc.RootElement.GetProperty("rejected").EnumerateArray())
+                if (item.GetProperty("reason").GetString() == "stopped" && item.GetProperty("i").TryGetInt32(out var index)) indexes.Add(index);
+        }
+        catch { } // Answer reports a body it cannot use.
+        return indexes;
     }
     private int Account()
     {
@@ -547,7 +584,7 @@ internal sealed class Engine : IDisposable
     {
         var queue = events.Snapshot();
         return JsonSerializer.Serialize(new {
-            install_id = id, last_heartbeat_day = state.LastHeartbeatDay, last_app_version = state.LastAppVersion,
+            install_id = id, last_heartbeat_day = state.LastHeartbeatDay, last_heartbeat_local_day = state.LastHeartbeatLocalDay, last_app_version = state.LastAppVersion,
             install_origin = state.InstallOrigin,
             install_claimed = state.InstallClaimed, install_due_at = state.InstallDueAt,
             install_first_try = state.InstallFirstTry, install_props = state.InstallProps,
